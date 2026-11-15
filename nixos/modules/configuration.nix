@@ -40,6 +40,8 @@
 
   hardware.i2c.enable = true;
   hardware.keyboard.qmk.enable = true;
+  hardware.keyboard.qmk.keychronSupport = true;
+  hardware.keyboard.zsa.enable = true;
 
   boot.supportedFilesystems = [ "ntfs" ];
 
@@ -272,6 +274,10 @@
     gnupg
     pinentry-gnome3
 
+    # ZSA
+    unstable.keymapp
+    unstable.zapp
+    unstable.kontroll
   ];
 
   fonts = {

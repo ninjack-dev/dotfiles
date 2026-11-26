@@ -16,7 +16,7 @@ local e14_F_keys = {
 }
 
 bind(
-	main_mod(),
+	"Super_L",
 	hl.dsp.global(":Super"),
 	{ description = "Global SUPER detection shortcut, used to provide held key context to some widgets" }
 )

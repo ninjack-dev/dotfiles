@@ -17,7 +17,7 @@
       grub.device = "nodev";
       grub.efiSupport = true;
       grub.useOSProber = true;
-      grub.configurationLimit = 30;
+      grub.configurationLimit = 5;
     };
     tmp.cleanOnBoot = true;
 

@@ -168,7 +168,7 @@
     yt-dlp
     usbutils
     gtk3
-    libsForQt5.qt5.qtwayland
+    qt5.qtwayland
     libsForQt5.qtstyleplugins
     tlrc
     nixfmt
@@ -213,7 +213,7 @@
     wl-clipboard
     nwg-look
     unstable.calibre
-    libreoffice-fresh
+    libreoffice
     (unstable.rofi.override {
       plugins = [
         unstable.rofi-calc

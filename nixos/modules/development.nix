@@ -21,7 +21,7 @@ let
     ];
 
     rust = with pkgs.unstable; [
-      (callPackage ../packages/rustup-wrapper.nix { })
+      rustup
       sccache
     ];
 

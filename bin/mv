@@ -1,0 +1,717 @@
+#!/bin/sh
+# mv-zoxide-wrapper
+#
+# Run the real mv, then update zoxide entries for any directories that moved.
+# Arguments are handed to mv unchanged. Only when a directory move succeeds
+# does the wrapper rewrite matching entries under the old path.
+#
+# Options are parsed the way the underlying mv parses them. GNU, BusyBox, and
+# Toybox allow options after operands. BSD and macOS mv stop option parsing at
+# the first operand, and POSIXLY_CORRECT has the same effect. Options that do
+# not affect move planning are left for the real mv to handle; if it rejects
+# one, it exits before moving anything.
+#
+# Paths containing newlines still move normally, but their zoxide entries are
+# left alone. zoxide prints query results one path per line, so such names
+# cannot be parsed reliably.
+#
+# Environment:
+#   MV_REAL                       Path to the real mv; skips PATH search.
+#   MV_WRAPPER_DEBUG=1            Write wrapper diagnostics to stderr.
+#   MV_WRAPPER_PERMUTE_OPTIONS=0|1
+#                                 Force option permutation detection.
+#
+# The marker on line 2 lets PATH search skip this wrapper when it is installed
+# as mv.
+
+set -eu
+
+WRAPPER_MARKER='# mv-zoxide-wrapper'
+NL='
+'
+# Path lists are newline-delimited. Disable globbing and use a newline as IFS
+# so ordinary for loops split only at newlines, preserving spaces and glob
+# characters in path names.
+set -f
+IFS=$NL
+
+REAL_MV=
+TARGET=
+TARGET_DIR=
+TARGET_DIR_SET=0
+NO_TARGET=0
+NO_FOLLOW_DEST=0
+EXCHANGE=0
+DASHDASH=0
+SOURCES=
+PREV=
+OPERAND_SEEN=0
+TAKES_NEXT=0
+TAKES_REST=0
+REPAIR_OLDS=
+REPAIR_NEWS=
+STATUS=0
+_MV_CWD_SET=0
+
+debug() {
+	[ "${MV_WRAPPER_DEBUG:-0}" = 1 ] || return 0
+	printf 'mv-zoxide: %s\n' "$*" >&2
+}
+
+warn() {
+	printf 'mv: warning: %s\n' "$*" >&2
+}
+
+is_path() {
+	[ -n "${1:-}" ] || return 1
+	case $1 in
+	*"$NL"*) return 1 ;;
+	esac
+	return 0
+}
+
+is_our_wrapper() {
+	_iw_first=
+	_iw_second=
+	if [ -r "$1" ]; then
+		{
+			IFS= read -r _iw_first || :
+			IFS= read -r _iw_second || :
+		} <"$1" 2>/dev/null
+	fi
+	[ "$_iw_second" = "$WRAPPER_MARKER" ]
+}
+
+find_real_mv() {
+	REAL_MV=
+	if [ -n "${MV_REAL:-}" ]; then
+		if [ -x "$MV_REAL" ]; then
+			REAL_MV=$MV_REAL
+			return 0
+		fi
+		debug "MV_REAL is not executable: $MV_REAL"
+		return 1
+	fi
+
+	_path=$PATH:
+	while [ -n "$_path" ]; do
+		_dir=${_path%%:*}
+		_path=${_path#*:}
+		[ -n "$_dir" ] || _dir=.
+		_candidate=$_dir/mv
+		if [ -f "$_candidate" ] && [ -x "$_candidate" ] &&
+			! is_our_wrapper "$_candidate"; then
+			REAL_MV=$_candidate
+			return 0
+		fi
+	done
+	return 1
+}
+
+list_pop() {
+	_lp_list=${1:-}
+	_POP=${_lp_list%%"$NL"*}
+	_REST=$_lp_list
+	case $_lp_list in
+	*"$NL"*) _REST=${_lp_list#*"$NL"} ;;
+	esac
+}
+
+list_has_line() {
+	[ -n "${2:-}" ] || return 1
+	case "$NL${1:-}$NL" in
+	*"$NL$2$NL"*) return 0 ;;
+	esac
+	return 1
+}
+
+add_source() {
+	is_path "${1:-}" || return 0
+	SOURCES=$SOURCES$1$NL
+}
+
+add_repair() {
+	is_path "${1:-}" && is_path "${2:-}" || return 0
+	REPAIR_OLDS=$REPAIR_OLDS$1$NL
+	REPAIR_NEWS=$REPAIR_NEWS$2$NL
+}
+
+collect_operand() {
+	if [ "$OPERAND_SEEN" -eq 1 ]; then
+		add_source "$PREV"
+	fi
+	PREV=$1
+	OPERAND_SEEN=1
+}
+
+finish_operands() {
+	if [ "$OPERAND_SEEN" -eq 1 ]; then
+		if [ "$TARGET_DIR_SET" -eq 1 ]; then
+			add_source "$PREV"
+			TARGET=$TARGET_DIR
+		else
+			TARGET=$PREV
+		fi
+	elif [ "$TARGET_DIR_SET" -eq 1 ]; then
+		TARGET=$TARGET_DIR
+	fi
+}
+
+resolve_long_name() {
+	_rln_prefix=$1
+	_rln_count=0
+	_rln_match=
+	for _rln_opt in backup context debug exchange force help interactive \
+		no-clobber no-copy no-dereference no-target-directory \
+		strip-trailing-slashes suffix target-directory update verbose version; do
+		case $_rln_opt in
+		"$_rln_prefix"*)
+			_rln_match=$_rln_opt
+			_rln_count=$((_rln_count + 1))
+			;;
+		esac
+	done
+	RESOLVED_LONG=
+	[ "$_rln_count" -eq 1 ] || return 0
+	case $_rln_match in
+	exchange | no-dereference | no-target-directory | suffix | target-directory)
+		RESOLVED_LONG=$_rln_match
+		;;
+	esac
+}
+
+# GNU, BusyBox, and Toybox permute options that appear after operands. BSD
+# and macOS mv stop option parsing at the first operand. Probe only when an
+# option-like token follows an operand, which avoids spawning a process on the
+# common fast path.
+options_permute() {
+	case ${_PERMUTE_OPTIONS:-} in
+	1) return 0 ;;
+	0) return 1 ;;
+	esac
+	case ${MV_WRAPPER_PERMUTE_OPTIONS:-} in
+	1)
+		_PERMUTE_OPTIONS=1
+		return 0
+		;;
+	0)
+		_PERMUTE_OPTIONS=0
+		return 1
+		;;
+	esac
+	if [ -n "${POSIXLY_CORRECT+x}" ]; then
+		# Some shells define POSIXLY_CORRECT without exporting it. Check the
+		# export list because only an exported value changes the real mv.
+		_exported=$(export -p 2>/dev/null) || _exported=
+		case $_exported in
+		*POSIXLY_CORRECT*)
+			_PERMUTE_OPTIONS=0
+			return 1
+			;;
+		esac
+	fi
+	_probe=$(LC_ALL=C "$REAL_MV" --version 2>&1) || :
+	case $_probe in
+	*'GNU coreutils'* | *BusyBox* | *[Tt]oybox*) _PERMUTE_OPTIONS=1 ;;
+	*) _PERMUTE_OPTIONS=0 ;;
+	esac
+	[ "$_PERMUTE_OPTIONS" = 1 ]
+}
+
+# Update planning state for an option the wrapper cares about.
+#   $1 option name, short or long
+#   $2 attached value, from =value or the rest of a short cluster
+#   $3 1 when $2 was attached, otherwise 0
+#   $4 1 when another argument follows
+#   $5 that following argument
+# TAKES_NEXT records whether the following argument belongs to this option.
+# TAKES_REST records whether the rest of a short cluster was consumed as a value.
+apply_option() {
+	_ao_opt=$1
+	_ao_val=${2:-}
+	_ao_has=${3:-0}
+	_ao_next_exists=${4:-0}
+	_ao_next=${5:-}
+	TAKES_NEXT=0
+	TAKES_REST=0
+	case $_ao_opt in
+	t | target-directory)
+		if [ "$_ao_has" -eq 1 ]; then
+			TARGET_DIR=$_ao_val
+			TAKES_REST=1
+		elif [ "$_ao_next_exists" -eq 1 ]; then
+			TARGET_DIR=$_ao_next
+			TAKES_NEXT=1
+		else
+			TARGET_DIR=
+		fi
+		TARGET_DIR_SET=1
+		;;
+	T | no-target-directory)
+		NO_TARGET=1
+		;;
+	h | no-dereference)
+		NO_FOLLOW_DEST=1
+		;;
+	x | exchange)
+		EXCHANGE=1
+		;;
+	S | suffix)
+		if [ "$_ao_has" -eq 1 ]; then
+			TAKES_REST=1
+		elif [ "$_ao_next_exists" -eq 1 ]; then
+			TAKES_NEXT=1
+		fi
+		;;
+	*) return 1 ;;
+	esac
+	return 0
+}
+
+# Unrecognized short options are skipped. If the real mv rejects one, it moves
+# nothing, so no repairs are needed.
+parse_short_cluster() {
+	_psc_rest=${1#-}
+	TAKES_NEXT=0
+	while [ -n "$_psc_rest" ]; do
+		_psc_char=${_psc_rest%"${_psc_rest#?}"}
+		_psc_rest=${_psc_rest#?}
+		_psc_has=0
+		[ -n "$_psc_rest" ] && _psc_has=1
+		_psc_next_exists=0
+		[ "$#" -gt 1 ] && _psc_next_exists=1
+		if apply_option "$_psc_char" "$_psc_rest" "$_psc_has" \
+			"$_psc_next_exists" "${2:-}"; then
+			[ "$TAKES_REST" -eq 0 ] || _psc_rest=
+		fi
+	done
+}
+
+parse_long_option() {
+	_plo_long=${1#--}
+	_plo_val=
+	_plo_has=0
+	case $_plo_long in
+	*=*)
+		_plo_val=${_plo_long#*=}
+		_plo_long=${_plo_long%%=*}
+		_plo_has=1
+		;;
+	esac
+	resolve_long_name "$_plo_long"
+	TAKES_NEXT=0
+	[ -n "$RESOLVED_LONG" ] || return 0
+	_plo_next_exists=0
+	[ "$#" -gt 1 ] && _plo_next_exists=1
+	apply_option "$RESOLVED_LONG" "$_plo_val" "$_plo_has" \
+		"$_plo_next_exists" "${2:-}" || :
+}
+
+parse_args() {
+	while [ "$#" -gt 0 ]; do
+		_arg=$1
+		shift
+		if [ "$DASHDASH" -eq 0 ]; then
+			case $_arg in
+			-- | -?*)
+				if [ "$OPERAND_SEEN" -eq 1 ] && ! options_permute; then
+					collect_operand "$_arg"
+					continue
+				fi
+				case $_arg in
+				--)
+					DASHDASH=1
+					continue
+					;;
+				--*)
+					parse_long_option "$_arg" "$@"
+					;;
+				*)
+					parse_short_cluster "$_arg" "$@"
+					;;
+				esac
+				[ "$TAKES_NEXT" -eq 0 ] || shift
+				continue
+				;;
+			esac
+		fi
+		collect_operand "$_arg"
+	done
+	finish_operands
+}
+
+init_cwds() {
+	[ "$_MV_CWD_SET" -eq 0 ] || return 0
+	_MV_PHYS_CWD=$(pwd -P 2>/dev/null) || _MV_PHYS_CWD=$PWD
+	_MV_LOGICAL_CWD=$(pwd -L 2>/dev/null) || _MV_LOGICAL_CWD=$_MV_PHYS_CWD
+	case $_MV_LOGICAL_CWD in
+	/*) ;;
+	*) _MV_LOGICAL_CWD=$_MV_PHYS_CWD ;;
+	esac
+	_MV_CWD_SET=1
+}
+
+# Normalize a path lexically to the absolute form zoxide stores. realpath(1)
+# is wrong here because zoxide keeps symlink components in its paths.
+normalize_path() {
+	_nrm_in=${1:-}
+	_nrm_base=${2:-}
+	if [ -z "$_nrm_base" ]; then
+		init_cwds
+		if [ "${_ZO_RESOLVE_SYMLINKS:-}" = 1 ]; then
+			_nrm_base=$_MV_PHYS_CWD
+		else
+			_nrm_base=$_MV_LOGICAL_CWD
+		fi
+	fi
+	# An empty internal result represents /.
+	case $_nrm_in in
+	/*) _nrm_out= ;;
+	*) _nrm_out=${_nrm_base%/} ;;
+	esac
+	while [ -n "$_nrm_in" ]; do
+		case $_nrm_in in
+		*/*)
+			_nrm_comp=${_nrm_in%%/*}
+			_nrm_in=${_nrm_in#*/}
+			;;
+		*)
+			_nrm_comp=$_nrm_in
+			_nrm_in=
+			;;
+		esac
+		case $_nrm_comp in
+		'' | .) ;;
+		..) [ -z "$_nrm_out" ] || _nrm_out=${_nrm_out%/*} ;;
+		*) _nrm_out=$_nrm_out/$_nrm_comp ;;
+		esac
+	done
+	_NORM=${_nrm_out:-/}
+}
+
+physical_of() {
+	_PHYS=$(cd -P "$1" 2>/dev/null && pwd -P) || _PHYS=
+}
+
+add_path_variant() {
+	is_path "${1:-}" || return 0
+	if ! list_has_line "$_PATH_VARIANTS" "$1"; then
+		_PATH_VARIANTS=$_PATH_VARIANTS$1$NL
+	fi
+}
+
+# A directory may appear in zoxide under a logical path, a physical path, or
+# both, depending on how it was added. Gather those variants. Do not resolve
+# the final component when it is a symlink, because moving the link renames
+# the link and leaves its target in place.
+collect_path_variants() {
+	_cpv_raw=${1:-}
+	_PATH_VARIANTS=
+	is_path "$_cpv_raw" || return 0
+	_cpv_follow=1
+	[ -L "$_cpv_raw" ] && _cpv_follow=0
+	case $_cpv_raw in
+	/*)
+		normalize_path "$_cpv_raw"
+		add_path_variant "$_NORM"
+		;;
+	*)
+		init_cwds
+		normalize_path "$_cpv_raw" "$_MV_LOGICAL_CWD"
+		add_path_variant "$_NORM"
+		normalize_path "$_cpv_raw" "$_MV_PHYS_CWD"
+		add_path_variant "$_NORM"
+		;;
+	esac
+	if [ "$_cpv_follow" -eq 1 ]; then
+		for _cpv_lex in $_PATH_VARIANTS; do
+			physical_of "$_cpv_lex"
+			[ -n "$_PHYS" ] || continue
+			add_path_variant "$_PHYS"
+		done
+	fi
+}
+
+base_name() {
+	_bn_in=${1:-}
+	while [ "$_bn_in" != / ] && [ "${_bn_in%/}" != "$_bn_in" ]; do
+		_bn_in=${_bn_in%/}
+	done
+	_BASE=${_bn_in##*/}
+	[ -n "$_BASE" ] || _BASE=/
+}
+
+# Fill ZOXIDE_DATA_DIRS with the directories zoxide might use. If _ZO_DATA_DIR
+# is set, use only that value. Otherwise follow dirs::data_local_dir("zoxide")
+# and include only paths that exist on this host.
+zoxide_data_dirs() {
+	ZOXIDE_DATA_DIRS=
+	if [ -n "${_ZO_DATA_DIR:-}" ]; then
+		ZOXIDE_DATA_DIRS=$_ZO_DATA_DIR$NL
+		return 0
+	fi
+	_zdd_base=$HOME/.local/share
+	[ -z "${XDG_DATA_HOME:-}" ] || _zdd_base=${XDG_DATA_HOME%/}
+	for _zdd_cand in "$_zdd_base/zoxide" \
+		"$HOME/Library/Application Support/zoxide"; do
+		[ ! -d "$_zdd_cand" ] || ZOXIDE_DATA_DIRS=$ZOXIDE_DATA_DIRS$_zdd_cand$NL
+	done
+}
+
+# Repairing is impossible if the database directory itself moved. zoxide will
+# look in the old location and may create an empty database there instead.
+database_moved() {
+	zoxide_data_dirs
+	for _dm_dir in $ZOXIDE_DATA_DIRS; do
+		collect_path_variants "$_dm_dir"
+		for _dm_path in $_PATH_VARIANTS; do
+			for _dm_old in $REPAIR_OLDS; do
+				case $_dm_old in
+				/) return 0 ;;
+				esac
+				case $_dm_path in
+				"$_dm_old" | "$_dm_old"/*) return 0 ;;
+				esac
+			done
+		done
+	done
+	return 1
+}
+
+# Record an old path to new path pair for a moved directory. Include every
+# stored spelling of the old path so entries written through symlinks or
+# logical paths are repaired too.
+plan_repairs() {
+	collect_path_variants "$1"
+	for _pr_variant in $_PATH_VARIANTS; do
+		[ "$_pr_variant" != "$2" ] || continue
+		add_repair "$_pr_variant" "$2"
+	done
+}
+
+build_repairs() {
+	[ "$OPERAND_SEEN" -eq 1 ] || return 0
+	[ -n "$TARGET" ] || return 0
+	is_path "$TARGET" || return 0
+
+	if [ "$EXCHANGE" -eq 1 ]; then
+		_br_src=${SOURCES%"$NL"}
+		[ -n "$_br_src" ] || return 0
+		case $_br_src in *"$NL"*) return 0 ;; esac
+
+		normalize_path "$TARGET"
+		_br_target_new=$_NORM
+		normalize_path "$_br_src"
+		_br_source_new=$_NORM
+		[ "$_br_target_new" != "$_br_source_new" ] || return 0
+		if [ -d "$_br_src" ]; then
+			plan_repairs "$_br_src" "$_br_target_new"
+		fi
+		if [ -d "$TARGET" ]; then
+			plan_repairs "$TARGET" "$_br_source_new"
+		fi
+		return 0
+	fi
+
+	# Decide whether each source ends up inside TARGET or replaces TARGET.
+	_br_dest_is_dir=0
+	if [ "$TARGET_DIR_SET" -eq 1 ] ||
+		{ [ "$NO_TARGET" -eq 0 ] && [ -d "$TARGET" ] &&
+			{ [ "$NO_FOLLOW_DEST" -eq 0 ] || [ ! -L "$TARGET" ]; }; }; then
+		_br_dest_is_dir=1
+	fi
+
+	_br_target=
+	for _br_src in $SOURCES; do
+		[ -d "$_br_src" ] || continue
+
+		if [ -z "$_br_target" ]; then
+			normalize_path "$TARGET"
+			_br_target=$_NORM
+		fi
+		if [ "$_br_dest_is_dir" -eq 1 ]; then
+			base_name "$_br_src"
+			case $_br_target in
+			/) _br_new=/$_BASE ;;
+			*) _br_new=$_br_target/$_BASE ;;
+			esac
+		else
+			_br_new=$_br_target
+		fi
+		plan_repairs "$_br_src" "$_br_new"
+	done
+	return 0
+}
+
+remove_entries() {
+	_rm_list=${1:-}
+	set --
+	for _rm_entry in $_rm_list; do
+		set -- "$@" "$_rm_entry"
+	done
+	[ "$#" -gt 0 ] || return 0
+
+	if ! zoxide remove "$@" >/dev/null 2>&1; then
+		# One missing entry can make the batch command abort before saving any
+		# removals. Retry individually so a stale path cannot block the rest.
+		for _rm_entry in "$@"; do
+			zoxide remove "$_rm_entry" >/dev/null 2>&1 ||
+				warn "failed to remove zoxide entry: $_rm_entry"
+		done
+	fi
+	return 0
+}
+
+entry_recorded() {
+	list_has_line "$2" "$1" && return 0
+	physical_of "$1"
+	[ -n "$_PHYS" ] && list_has_line "$2" "$_PHYS"
+}
+
+# Add the rewritten entries, then check that zoxide kept them. zoxide add can
+# exit successfully while ignoring a path, for example when _ZO_EXCLUDE_DIRS
+# matches it. Check once after all adds so command failures are reported first.
+add_entries() {
+	_ad_scores=${1:-}
+	_ad_list=${2:-}
+	_ad_attempted=
+	_ad_failed=
+	while [ -n "$_ad_list" ]; do
+		list_pop "$_ad_scores"
+		_ad_score=$_POP
+		_ad_scores=$_REST
+		list_pop "$_ad_list"
+		_ad_list=$_REST
+		_ad_entry=$_POP
+		[ -n "$_ad_entry" ] || continue
+		if [ ! -d "$_ad_entry" ]; then
+			debug "destination is not a directory, skipping add: $_ad_entry"
+			continue
+		fi
+		_ad_attempted=$_ad_attempted$_ad_entry$NL
+		set -- add
+		[ -z "$_ad_score" ] || set -- "$@" -s "$_ad_score"
+		set -- "$@" "$_ad_entry"
+		if ! zoxide "$@" >/dev/null 2>&1; then
+			warn "failed to add zoxide entry: $_ad_entry"
+			_ad_failed=$_ad_failed$_ad_entry$NL
+		fi
+	done
+
+	[ -n "$_ad_attempted" ] || return 0
+	if ! _ad_db=$(zoxide query -l -a 2>/dev/null); then
+		warn 'failed to verify zoxide entries after repair'
+		return 0
+	fi
+	for _ad_entry in $_ad_attempted; do
+		if list_has_line "$_ad_failed" "$_ad_entry"; then
+			continue
+		fi
+		if entry_recorded "$_ad_entry" "$_ad_db"; then
+			continue
+		fi
+		warn "zoxide did not record entry (excluded or rejected): $_ad_entry"
+	done
+	return 0
+}
+
+# Turn planned directory repairs into per-entry rewrites carrying the old
+# entry, the new entry, and the current score.
+collect_rewrites() {
+	_rw_old=
+	_rw_new=
+	_rw_scores=
+	_rw_olds=$REPAIR_OLDS
+	_rw_news=$REPAIR_NEWS
+	while [ -n "$_rw_olds" ]; do
+		list_pop "$_rw_olds"
+		_rw_from=$_POP
+		_rw_olds=$_REST
+		list_pop "$_rw_news"
+		_rw_to=$_POP
+		_rw_news=$_REST
+		[ -n "$_rw_from" ] || continue
+
+		if [ "$EXCHANGE" -eq 0 ] &&
+			{ [ -e "$_rw_from" ] || [ -L "$_rw_from" ]; }; then
+			# The source still exists, so -n, -i, or -u skipped moving it.
+			debug "source still exists, not repairing: $_rw_from"
+			continue
+		fi
+		if [ ! -d "$_rw_to" ]; then
+			debug "destination is not a directory, not repairing: $_rw_to"
+			continue
+		fi
+		if ! _rw_output=$(zoxide query -l -a --score --base-dir \
+			"$_rw_from" 2>/dev/null); then
+			warn "zoxide query failed for: $_rw_from"
+			continue
+		fi
+		[ -n "$_rw_output" ] || continue
+
+		for _rw_line in $_rw_output; do
+			_rw_line=${_rw_line#"${_rw_line%%[! ]*}"}
+			_rw_score=${_rw_line%% *}
+			_rw_entry=${_rw_line#* }
+			[ -n "$_rw_entry" ] || continue
+			[ "$_rw_entry" != "$_rw_line" ] || continue
+			[ -n "$_rw_score" ] || _rw_score=4.0
+
+			_rw_suffix=${_rw_entry#"$_rw_from"}
+			if [ "$_rw_from" = / ] && [ -n "$_rw_suffix" ]; then
+				_rw_suffix=/$_rw_suffix
+			fi
+			_rw_old=$_rw_old$_rw_entry$NL
+			_rw_new=$_rw_new$_rw_to$_rw_suffix$NL
+			_rw_scores=$_rw_scores$_rw_score$NL
+		done
+	done
+	return 0
+}
+
+repair_entries() {
+	[ -n "$REPAIR_OLDS" ] || return 0
+	if ! command -v zoxide >/dev/null 2>&1; then
+		debug 'zoxide not found; database left untouched'
+		return 0
+	fi
+	if database_moved; then
+		warn 'zoxide data directory is inside a moved path; skipping zoxide repairs'
+		return 0
+	fi
+	if [ "$EXCHANGE" -eq 1 ] && [ "$STATUS" -ne 0 ]; then
+		return 0
+	fi
+
+	collect_rewrites
+	[ -n "$_rw_old" ] || return 0
+	# query --score returns frecency, while add -s expects rank and resets
+	# last_accessed to now (the 4x bucket). Divide by 4 to keep the score.
+	if ! _rw_add_scores=$(printf '%s' "$_rw_scores" |
+		awk '{ printf "%.4f\n", $1 / 4 }' 2>/dev/null); then
+		warn 'failed to convert zoxide scores; using default rank'
+		_rw_add_scores=
+	fi
+	remove_entries "$_rw_old"
+	add_entries "$_rw_add_scores" "$_rw_new"
+	return 0
+}
+
+if ! find_real_mv; then
+	printf 'mv: cannot find the underlying mv executable\n' >&2
+	exit 127
+fi
+debug "using mv: $REAL_MV"
+
+parse_args "$@"
+build_repairs
+
+if [ -z "$REPAIR_OLDS" ]; then
+	# No zoxide entries can be affected, so replace this process with mv.
+	exec "$REAL_MV" "$@"
+fi
+
+STATUS=0
+"$REAL_MV" "$@" || STATUS=$?
+repair_entries
+exit "$STATUS"

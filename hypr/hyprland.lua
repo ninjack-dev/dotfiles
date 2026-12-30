@@ -144,6 +144,11 @@ hl.config({
 
 	render = {
 		direct_scanout = 1,
+		cm_auto_hdr = 0,
+	},
+
+	quirks = {
+		prefer_hdr = "gamescope_only",
 	},
 
 	binds = {

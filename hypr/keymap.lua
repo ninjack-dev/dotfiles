@@ -74,6 +74,31 @@ bind(
 	{ description = "Fullscreen a window" }
 )
 
+bind(main_mod("ALT + B"), function()
+	local monitor = hl.get_active_monitor()
+	if not monitor then
+		return
+	end
+
+	local hardware = monitor.hardware_details
+	if not hardware or not hardware.bt2020 or not hardware.hdr then
+		return
+	end
+
+	local selector = "desc:" .. monitor.description
+	local hdr_enabled = monitor.cm == "hdr" or monitor.cm == "hdredid"
+	hl.monitor({
+		output = selector,
+		cm = hdr_enabled and "srgb" or "hdr",
+	})
+
+	hl.notification.create({
+		text = (hdr_enabled and "HDR enabled on " or "HDR disabled on " ) .. monitor.name,
+		icon = "info",
+    timeout = 7000,
+	})
+end, { description = "Toggle HDR on the focused monitor" })
+
 for i = 1, 10 do
 	local key = i % 10
 	bind(main_mod(key), hl.dsp.focus({ workspace = i }), { description = "Go to workspace " .. i })
